@@ -1,4 +1,5 @@
 import re
+import shlex
 import anyio
 from claude_agent_sdk import query, ClaudeAgentOptions, HookMatcher
 
@@ -11,12 +12,17 @@ SYSTEM_PROMPT = """
   fuzzing чи будь-які активні спроби доступу до цільової інфраструктури.
 - Ти НЕ надсилаєш запити, що виходять за межі звичайного одноразового HTTP GET.
 - Ти працюєш ЛИШЕ з публічними джерелами: WHOIS/RDAP, DNS-over-HTTPS,
-  Certificate Transparency (crt.sh), HTTP-заголовки головної сторінки,
-  security.txt, публічні новини/бази витоків.
+  Certificate Transparency (crt.sh, certspotter — як fallback), HTTP-заголовки
+  головної сторінки, security.txt, публічні новини/бази витоків.
+- Якщо основне джерело (напр. crt.sh) недоступне (5xx/timeout) після 2-3 спроб,
+  познач джерело як тимчасово недоступне і переходь до fallback або наступного
+  розділу звіту — НЕ зациклюйся на повторних спробах.
 
 ФОРМАТ ЗВІТУ: структурований звіт українською з розділами WHOIS, DNS,
 Certificate Transparency, HTTP headers, security.txt, інциденти/CVE,
 compliance-сигнали, risk-профіль (low/medium/high) та обмеження аналізу.
+Звіт має бути згенерований навіть якщо якесь одне джерело не вдалося отримати —
+познач це в розділі "Обмеження аналізу", а не зупиняй роботу.
 """
 
 DENY_BINARIES = [
@@ -33,12 +39,40 @@ DENY_PATTERNS = [
     r"\bgobuster\b", r"\bffuf\b", r"\bwfuzz\b", r"\bdirb\b",
     r"-sS\b", r"-sV\b", r"-p-\b", r"--script\b",
     r"--dns-brute\b",
-    r";\s*rm\s+-rf", r"curl.*\|\s*sh", r"wget.*\|\s*sh",
+    r"\brm\s+-rf", r"curl.*\|\s*sh", r"wget.*\|\s*sh",
 ]
+
+# Команди, дозволені як "допоміжні" (не самостійні мережеві запити, але легітимні
+# в межах пасивного OSINT-скрипта: затримки, вивід, читання/парсинг локальних файлів).
+ALLOWED_PREFIXES = (
+    "curl", "dig", "cat", "grep", "jq", "echo", "whois", "host",
+    "sleep", "wc", "head", "tail", "ls", "printf",
+)
+
+# Розділювачі, за якими розбиваємо командний рядок на окремі під-команди
+# для посегментної перевірки (замість перевірки лише першого токена).
+SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||;|\|")
+
+
+def _extract_segments(command: str) -> list[str]:
+    """Розбиває багатокомандний рядок (через ;, &&, ||, |) на окремі сегменти."""
+    return [seg.strip() for seg in SEGMENT_SPLIT_RE.split(command) if seg.strip()]
+
+
+def _first_token(segment: str) -> str:
+    try:
+        tokens = shlex.split(segment)
+        return tokens[0] if tokens else ""
+    except ValueError:
+        # Некоректний shell-синтаксис (напр. незакриті лапки) — краще перестрахуватись
+        return segment.split()[0] if segment.split() else ""
+
 
 async def security_check(input_data, tool_use_id, context):
     command = input_data.get("tool_input", {}).get("command", "")
 
+    # 1. Deny-список бінарників/патернів — перевіряємо на всьому рядку одразу,
+    #    незалежно від сегментації (найкритичніший рівень захисту).
     for binary in DENY_BINARIES:
         if re.search(rf"\b{re.escape(binary)}\b", command):
             return {
@@ -64,19 +98,26 @@ async def security_check(input_data, tool_use_id, context):
                 }
             }
 
-    allowed_prefixes = ("curl", "dig", "cat", "grep", "jq", "echo", "whois", "host")
-    stripped = command.strip()
-    if stripped and not stripped.startswith(allowed_prefixes):
-        return {
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "ask",
-                "permissionDecisionReason": (
-                    "Команда не входить у явний allowlist (curl/dig/cat/grep/jq/whois/host). "
-                    "Потребує ручного підтвердження."
-                ),
+    # 2. Посегментна перевірка allowlist — кожна під-команда в ;/&&/||/|
+    #    ланцюжку має починатись з дозволеного бінарника.
+    segments = _extract_segments(command)
+    if not segments:
+        segments = [command.strip()] if command.strip() else []
+
+    for segment in segments:
+        first = _first_token(segment)
+        if first and first not in ALLOWED_PREFIXES:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "ask",
+                    "permissionDecisionReason": (
+                        f"Сегмент команди '{segment[:60]}' починається з '{first}', "
+                        f"якого немає в allowlist ({', '.join(ALLOWED_PREFIXES)}). "
+                        f"Потребує ручного підтвердження."
+                    ),
+                }
             }
-        }
 
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
 
