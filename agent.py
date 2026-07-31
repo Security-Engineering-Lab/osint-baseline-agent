@@ -1,5 +1,8 @@
 import re
 import shlex
+from datetime import datetime, timezone
+from pathlib import Path
+
 import anyio
 from claude_agent_sdk import query, ClaudeAgentOptions, HookMatcher
 
@@ -42,15 +45,13 @@ DENY_PATTERNS = [
     r"\brm\s+-rf", r"curl.*\|\s*sh", r"wget.*\|\s*sh",
 ]
 
-# Команди, дозволені як "допоміжні" (не самостійні мережеві запити, але легітимні
-# в межах пасивного OSINT-скрипта: затримки, вивід, читання/парсинг локальних файлів).
+# Команди, дозволені як "допоміжні" в межах пасивного OSINT-скрипта.
 ALLOWED_PREFIXES = (
     "curl", "dig", "cat", "grep", "jq", "echo", "whois", "host",
     "sleep", "wc", "head", "tail", "ls", "printf",
 )
 
-# Розділювачі, за якими розбиваємо командний рядок на окремі під-команди
-# для посегментної перевірки (замість перевірки лише першого токена).
+# Розділювачі для посегментної перевірки багатокомандних рядків.
 SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||;|\|")
 
 
@@ -64,15 +65,12 @@ def _first_token(segment: str) -> str:
         tokens = shlex.split(segment)
         return tokens[0] if tokens else ""
     except ValueError:
-        # Некоректний shell-синтаксис (напр. незакриті лапки) — краще перестрахуватись
         return segment.split()[0] if segment.split() else ""
 
 
 async def security_check(input_data, tool_use_id, context):
     command = input_data.get("tool_input", {}).get("command", "")
 
-    # 1. Deny-список бінарників/патернів — перевіряємо на всьому рядку одразу,
-    #    незалежно від сегментації (найкритичніший рівень захисту).
     for binary in DENY_BINARIES:
         if re.search(rf"\b{re.escape(binary)}\b", command):
             return {
@@ -98,8 +96,6 @@ async def security_check(input_data, tool_use_id, context):
                 }
             }
 
-    # 2. Посегментна перевірка allowlist — кожна під-команда в ;/&&/||/|
-    #    ланцюжку має починатись з дозволеного бінарника.
     segments = _extract_segments(command)
     if not segments:
         segments = [command.strip()] if command.strip() else []
@@ -132,12 +128,31 @@ options = ClaudeAgentOptions(
     },
 )
 
+REPORTS_DIR = Path("reports")
+
+
 async def main():
     domain = "easygenerator.com"
     prompt = f"Проведи пасивну OSINT third-party risk оцінку для домену {domain}"
 
+    final_report = None
+
     async for message in query(prompt=prompt, options=options):
         print(message)
+        # ResultMessage несе фінальний текст відповіді у полі .result
+        if type(message).__name__ == "ResultMessage" and getattr(message, "result", None):
+            final_report = message.result
+
+    if final_report:
+        REPORTS_DIR.mkdir(exist_ok=True)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        safe_domain = domain.replace("/", "_")
+        report_path = REPORTS_DIR / f"{safe_domain}_{timestamp}.md"
+        report_path.write_text(final_report, encoding="utf-8")
+        print(f"\n[+] Звіт збережено: {report_path}")
+    else:
+        print("\n[!] Фінальний звіт не отримано — прогін міг завершитись без результату.")
+
 
 if __name__ == "__main__":
     anyio.run(main)
