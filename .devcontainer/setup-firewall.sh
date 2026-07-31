@@ -29,6 +29,8 @@ ALLOWED_DOMAINS=(
   "rdap.afrinic.net"
   "whois.iana.org"
   "whois.verisign-grs.com"
+  "api.anthropic.com"
+  "statsig.anthropic.com"
 )
 
 echo "[*] Резолвимо дозволені домени та додаємо IP до ipset..."
